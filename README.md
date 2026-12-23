@@ -63,6 +63,9 @@ single = det.predict_single(torque_list, angle_list)
 # 运行全部单元测试（纯 NumPy，无需数据库）
 python3 -B -m unittest discover -v
 
+# 运行完整推理接口示例（单条 / 批量分流 / 工位配置 / JSON 服务封装）
+python3 -B example_inference.py
+
 # 运行 6 组核心物理场景确定性演示
 python3 -B curve_detector.py
 ```
@@ -91,7 +94,8 @@ python3 -B curve_detector.py
 |---|---|---|
 | [curve_detector.py](curve_detector.py) | V2.0.4 主入口：`CurveDetector`、`CurvePredictor`、`PROCESS_FEATURE_KEYS` 及演示 `demo()` | `numpy` + 标准库 |
 | [focused_rules.py](focused_rules.py) | 两阶段检测：`GlobalMorphologyLimits` / `screen_global_morphology` 与 `FocusedLimits` / `01/02/03/05` 事件检测 | `numpy` + 标准库 |
-| [test_detector.py](test_detector.py) | V2.0.4 单元测试、边界与 `N/A` 语义及实测波形回归套件（34 项） | `numpy`, `unittest` |
+| [example_inference.py](example_inference.py) | 完整可运行推理接口示例（单条、批量分流、工位定制、JSON-safe `TighteningInspectionService`） | `numpy` + 标准库 |
+| [test_detector.py](test_detector.py) | V2.0.4 单元测试、边界与 `N/A` 语义、示例接口及实测波形回归套件（35 项） | `numpy`, `unittest` |
 | [reports/ok_alarms_report_v204.html](reports/ok_alarms_report_v204.html) | V2.0.4 工具 OK 报警全量离线 SVG 审查报告（83 条 NG，0 条 REVIEW） | 浏览器离线打开 |
 | [CHANGELOG.md](CHANGELOG.md) | 完整版本演进记录 | — |
 | [HANDOFF.md](HANDOFF.md) | 工程交接文档、参数手册与后续路线图 | — |

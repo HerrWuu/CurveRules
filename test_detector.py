@@ -1,10 +1,12 @@
 """CurveRules V2.0.4 回归测试套件（纯 NumPy + unittest，不依赖现场数据库）。"""
 
+import json
 import unittest
 
 import numpy as np
 
 from curve_detector import PROCESS_FEATURE_KEYS, CurveDetector, CurvePredictor
+from example_inference import TighteningInspectionService, format_result_for_api
 from focused_rules import FocusedLimits
 
 
@@ -599,6 +601,30 @@ class TestCurveDetector(unittest.TestCase):
         ]
         r3 = self.detector.predict_single(*ramp(knots_bump, step=0.5))
         self.assertEqual(r3["status"], "OK", f"未即时恢复的快旋中等扰动误报 02: {r3['diagnosis']}")
+
+    def test_example_inference_api_service_and_json_payload(self):
+        service = TighteningInspectionService(process_mode="auto")
+        t_ok, a_ok = make_two_step_normal()
+        t_05, a_05 = make_stripping_drop()
+        t_no_ang, _ = make_single_step_normal()
+        response = service.inspect_batch([
+            ("C-OK", t_ok, a_ok),
+            ("C-NG", t_05, a_05),
+            ("C-REV", t_no_ang, [0.0] * len(t_no_ang)),
+            ("C-INV", t_ok, a_ok[:-1]),
+        ])
+        # 严格可 JSON 序列化且剔除了大体积原始数组字段
+        encoded = json.dumps(response, ensure_ascii=False)
+        decoded = json.loads(encoded)
+        self.assertEqual(
+            decoded["summary"]["status_counts"],
+            {"OK": 1, "NG": 1, "REVIEW": 1, "INVALID_DATA": 1},
+        )
+        self.assertEqual(decoded["summary"]["fault_counts"], {"05": 1})
+        for item in decoded["items"]:
+            self.assertNotIn("torque_trimmed", item)
+            self.assertNotIn("theta_trimmed", item)
+        self.assertEqual(format_result_for_api("C-NONE", None)["status"], "INVALID_DATA")
 
 
 if __name__ == "__main__":

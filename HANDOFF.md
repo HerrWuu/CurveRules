@@ -11,7 +11,8 @@
 |---|---|---|
 | [curve_detector.py](curve_detector.py) | 核心检测器 `CurveDetector`、批量预测封装 `CurvePredictor`、`PROCESS_FEATURE_KEYS`（18 项过程特征）与 `demo()` | 仅 `numpy` + 标准库 |
 | [focused_rules.py](focused_rules.py) | 两阶段检测：`GlobalMorphologyLimits` / `screen_global_morphology` 与 `FocusedLimits` / `extract_focused` / `check_focused` | 仅 `numpy` + 标准库 |
-| [test_detector.py](test_detector.py) | 完整单元测试、`N/A` 语义、异常输入隔离与实测形态回归套件（34 项） | 仅 `numpy` + `unittest` |
+| [example_inference.py](example_inference.py) | 完整推理接口示例（单条实时、批量状态分流、工位定制、`TighteningInspectionService` 与 JSON 序列化） | 仅 `numpy` + 标准库 |
+| [test_detector.py](test_detector.py) | 完整单元测试、`N/A` 语义、异常输入隔离、示例接口与实测形态回归套件（35 项） | 仅 `numpy` + `unittest` |
 | [reports/ok_alarms_report_v204.html](reports/ok_alarms_report_v204.html) | 1,200 条 InfluxDB 工具 OK 原始曲线中全部 83 条报警的离线 SVG 审查报告 | 浏览器离线打开 |
 | [README.md](README.md) | 项目总览、架构、API 与校准结果摘要 | — |
 | [CHANGELOG.md](CHANGELOG.md) | 历史版本演进日志 | — |
@@ -112,8 +113,9 @@ single = CurveDetector().predict_single(torque_list, angle_list)
 
 ```bash
 python3 -B -m unittest discover -v
+python3 -B example_inference.py
 python3 -B curve_detector.py
-python3 -m py_compile curve_detector.py focused_rules.py test_detector.py
+python3 -m py_compile curve_detector.py focused_rules.py example_inference.py test_detector.py
 ```
 
 ---

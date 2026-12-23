@@ -14,6 +14,7 @@
   - 新增 [test_detector.py](test_detector.py)（34 项纯 NumPy + `unittest` 回归测试，覆盖四类故障、采样密度、输入隔离、`N/A` 语义及 V2.0.2–V2.0.4 实测形态）。
 - **已删除的旧文件**：全部旧规则与工具脚本（`rulesCY.py`、`RulesPredict.py`、`test_rules.py`、`inference_curves.py`、`export_curves_to_csv.py`、`infertools/`、`data.csv`）、旧测试与中间文档（`test_v2_rules.py`、`test_backtest.py`、`test_focused_rules.py`、`plot_examples.py`、`PLAN.md`）、旧版报告 `reports/ok_alarms_report_v203.html`、`examples/` 及说明书 HTML。
 - **文档更新**：同步重写 [README.md](README.md) 与 [HANDOFF.md](HANDOFF.md) 以匹配当前精简架构。
+- **推理接口示例**：新增 [example_inference.py](example_inference.py)（纯 NumPy + 标准库），完整演示单条实时推理、混合批次状态分流、工位定制阈值/工艺模式及 JSON-safe 服务封装 `TighteningInspectionService` / `format_result_for_api`，并在 [test_detector.py](test_detector.py) 中补充序列化与状态分流回归测试（35/35 OK）。
 
 ---
 
