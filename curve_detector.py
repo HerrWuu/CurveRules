@@ -1,0 +1,970 @@
+"""
+CurveRules V2.0.4 核心检测器（两阶段 T–θ 物理规则方案）
+
+流水线：
+1. 信号预处理（长度对齐、清洗非有限值、角度归零、保留峰顶等角保持段、
+   剥离峰后短角 PF6000 断电惯性卸荷，识别 θ_snug 与合法停枪窗口 stop_windows）
+2. 18 项标准过程特征提取（不可识别严格返回 None，d2 预留供 V2.1 同组基线使用）
+3. 阶段一：总体曲线形态初筛（focused_rules.screen_global_morphology）
+4. 阶段二：四类现场故障 T–θ 事件定位（01 / 02 / 03 / 05）
+5. 确定性连续评分与批量隔离封装（CurvePredictor）
+
+仅依赖 Python 标准库与 NumPy（兼容 NumPy 1.x / 2.x）。
+"""
+
+import logging
+from typing import Dict, List, Optional, Tuple, Union
+
+import numpy as np
+
+from focused_rules import (
+    FocusedLimits,
+    GlobalMorphologyLimits,
+    check_focused,
+    extract_focused,
+)
+
+__version__ = "2.0.4"
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# 18 项标准过程特征键名（对应《拧紧过程特征说明书 V1.00》）
+PROCESS_FEATURE_KEYS: Tuple[str, ...] = (
+    "dtheta1",
+    "dtheta2",
+    "k2",
+    "g_min_s1",
+    "g_min_s2",
+    "a_min_s1",
+    "rs_torque_mean",
+    "rs_torque_std",
+    "theta_snug",
+    "delta",
+    "dtheta_stop",
+    "eta",
+    "energy",
+    "n_rev",
+    "l_plat",
+    "rho",
+    "r_ratio",
+    "d2",
+)
+
+
+def _median_filter_3(arr: np.ndarray) -> np.ndarray:
+    """纯 NumPy 3 点中值滤波（仅用于峰值候选与事件去毛刺，不改变原始扭矩读数）。"""
+    if len(arr) < 3:
+        return arr.copy()
+    padded = np.pad(arr, (1, 1), mode="edge")
+    stacked = np.vstack([padded[:-2], padded[1:-1], padded[2:]])
+    return np.median(stacked, axis=0)
+
+
+def _trapezoid(y: np.ndarray, x: np.ndarray) -> float:
+    """兼容 NumPy 1.x 与 2.x 的梯形数值积分。"""
+    if len(y) < 2 or len(x) < 2:
+        return 0.0
+    return float(np.sum(0.5 * (y[:-1] + y[1:]) * np.diff(x)))
+
+
+def _ols_slope(theta_seg: np.ndarray, torque_seg: np.ndarray) -> Optional[float]:
+    """
+    最小二乘线性回归斜率 dT/dθ（单位：N·m/°）。
+    角度跨度 < 0.1° 或 |slope| > 500 N·m/° 时返回 None (N/A)。
+    """
+    if len(theta_seg) < 2 or len(torque_seg) < 2:
+        return None
+    if float(np.max(theta_seg) - np.min(theta_seg)) < 0.1:
+        return None
+    x = theta_seg - float(np.mean(theta_seg))
+    denom = float(np.dot(x, x))
+    if denom < 1e-12:
+        return None
+    y = torque_seg - float(np.mean(torque_seg))
+    slope = float(np.dot(x, y) / denom)
+    if not np.isfinite(slope) or abs(slope) > 500.0:
+        return None
+    return slope
+
+
+def _binned_min_slope(
+    theta_seg: np.ndarray, torque_seg: np.ndarray, n_bins: int
+) -> Optional[float]:
+    """等样本分箱最小二乘回归斜率最小值（相邻箱共享边界点）。"""
+    n = len(theta_seg)
+    if n < 4 or len(torque_seg) < 4:
+        return None
+    if float(np.max(theta_seg) - np.min(theta_seg)) < 0.1:
+        return None
+    actual_bins = min(n_bins, n // 2)
+    if actual_bins < 1:
+        return None
+
+    edges = np.linspace(0, n - 1, actual_bins + 1).round().astype(int)
+    valid_slopes: List[float] = []
+    for b in range(actual_bins):
+        s_idx, e_idx = int(edges[b]), int(edges[b + 1])
+        if e_idx <= s_idx:
+            continue
+        slope = _ols_slope(theta_seg[s_idx : e_idx + 1], torque_seg[s_idx : e_idx + 1])
+        if slope is not None:
+            valid_slopes.append(slope)
+    return float(min(valid_slopes)) if valid_slopes else None
+
+
+def _find_local_maxima(arr: np.ndarray, start: int, end: int) -> List[int]:
+    """在开区间 (start, end) 内查找局部极大值位置（兼容平顶峰）。"""
+    if end - start < 2:
+        return []
+    maxima: List[int] = []
+    was_rising = False
+    for i in range(start + 1, end):
+        if arr[i] > arr[i - 1]:
+            was_rising = True
+        elif arr[i] < arr[i - 1]:
+            if was_rising and (i - 1) > start:
+                maxima.append(i - 1)
+            was_rising = False
+    if was_rising and end < len(arr) and arr[end] < arr[end - 1] and (end - 1) > start:
+        maxima.append(end - 1)
+    return maxima
+
+
+class CurveDetector:
+    """
+    V2.0.4 两阶段拧紧曲线异常检测器（纯 T–θ 物理规则）。
+
+    输出状态严格互斥：
+    - OK：适用的专项规则与总体形态初筛均未命中
+    - NG：命中阶段二故障事件（01/02/03/05）或阶段一总体形态初筛兜底
+    - REVIEW：证据不足（如无有效夹紧转角、声明两步但无真实停枪、显著增扭时角度静止）
+    - INVALID_DATA：批量入口中通道无效、长度不一致或格式错误
+    """
+
+    def __init__(
+        self,
+        process_mode: str = "auto",
+        max_single_drop: float = 0.05,
+        drop_noise_floor: float = 0.005,
+        min_t1_stop_angle: float = -3.0,
+        max_t1_stop_angle: float = 5.0,
+        max_shutoff_coast_deg: float = 2.5,
+        min_plateau_angle: float = 3.0,
+        max_plateau_angle: float = 8.0,
+        max_plateau_ratio: float = 0.25,
+        min_stall_samples: int = 5,
+        focused_limits: Optional[FocusedLimits] = None,
+        global_limits: Optional[GlobalMorphologyLimits] = None,
+    ):
+        if process_mode not in ("auto", "single_step", "two_step"):
+            raise ValueError(
+                f"process_mode 必须为 'auto'、'single_step' 或 'two_step'，收到: {process_mode}"
+            )
+        self.process_mode = process_mode
+        self.max_single_drop = max_single_drop
+        self.drop_noise_floor = drop_noise_floor
+        self.min_t1_stop_angle = min_t1_stop_angle
+        self.max_t1_stop_angle = max_t1_stop_angle
+        self.max_shutoff_coast_deg = max_shutoff_coast_deg
+        self.min_plateau_angle = min_plateau_angle
+        self.max_plateau_angle = max_plateau_angle
+        self.max_plateau_ratio = max_plateau_ratio
+        self.min_stall_samples = min_stall_samples
+        self.focused_limits = focused_limits or FocusedLimits()
+        self.global_limits = global_limits or GlobalMorphologyLimits()
+
+    @staticmethod
+    def _clean_1d_signal(values: List[float]) -> Optional[np.ndarray]:
+        """将一维输入转为 float64 数组，插值孤立非有限值；坏点 >10% 返回 None。"""
+        try:
+            arr = np.asarray(values, dtype=np.float64)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if arr.ndim != 1 or arr.size < 10:
+            return None
+        finite_mask = np.isfinite(arr)
+        invalid_count = int(len(arr) - np.sum(finite_mask))
+        if invalid_count == 0:
+            return arr
+        if invalid_count / len(arr) > 0.10 or int(np.sum(finite_mask)) < 2:
+            return None
+        idx = np.arange(len(arr))
+        return np.interp(idx, idx[finite_mask], arr[finite_mask])
+
+    def _detect_keypoints(
+        self, torque: np.ndarray, theta: np.ndarray, angle_available: bool
+    ) -> Dict:
+        """
+        识别关键点：
+        - peak_idx / T_peak（严格使用原始扭矩）
+        - snug_idx（自适应贴合点 θ_snug）
+        - t1_start_idx / t1_end_idx / has_real_t1_stop / stop_windows
+          （中值曲线计算突显度、兼容负向弹性回弹、支持合法三步递进停枪、
+           完整走完谷底后仅对超界候选修正平顶肩部陡降缘）
+        - t2_idx / T2（峰值前最后一个 >=85% 峰值的稳定肩部局部极大，否则取峰值）
+        """
+        n = len(torque)
+        peak_idx = int(np.argmax(torque))
+        t_peak = float(torque[peak_idx])
+
+        pre_peak = torque[:peak_idx]
+        low_t = pre_peak[pre_peak < 0.05 * t_peak]
+        if len(low_t) >= 5:
+            baseline = float(np.median(low_t))
+            mad = float(np.median(np.abs(low_t - baseline)))
+            snug_thresh = max(0.04 * t_peak, baseline + 4.0 * mad, 0.25)
+        else:
+            snug_thresh = max(0.04 * t_peak, 0.25)
+
+        snug_idx = None
+        for i in range(0, peak_idx + 1):
+            win_end = min(i + 3, peak_idx + 1)
+            if np.all(torque[i:win_end] > snug_thresh):
+                snug_idx = i
+                break
+        if snug_idx is None:
+            above = np.where(torque[: peak_idx + 1] >= snug_thresh)[0]
+            snug_idx = int(above[0]) if len(above) > 0 else 0
+
+        fallback_candidates = np.where(torque[snug_idx : peak_idx + 1] >= 0.25 * t_peak)[0]
+        if len(fallback_candidates) > 0:
+            fallback_t1 = snug_idx + int(fallback_candidates[0])
+        else:
+            fallback_t1 = (snug_idx + peak_idx) // 2
+
+        t1_start_idx = fallback_t1
+        t1_end_idx = fallback_t1
+        has_real_t1_stop = False
+        stop_windows: List[Tuple[int, int]] = []
+
+        t_med = _median_filter_3(torque[: peak_idx + 1])
+
+        if self.process_mode != "single_step" and (peak_idx - snug_idx) >= 5:
+            raw_peaks = _find_local_maxima(t_med, snug_idx, peak_idx)
+            prom_min = max(0.03 * t_peak, 0.8)
+            drop_min = max(0.015 * t_peak, 0.5)
+
+            seen_p = set()
+            candidates: List[Tuple[int, int, float, float, float]] = []
+            for cand in raw_peaks:
+                lo = max(snug_idx + 1, cand - 1)
+                hi = min(peak_idx - 1, cand + 1)
+                p = lo + int(np.argmax(torque[lo : hi + 1]))
+                if p in seen_p:
+                    continue
+                seen_p.add(p)
+
+                t_p = float(torque[p])
+                if not (0.08 * t_peak <= t_p <= 0.86 * t_peak):
+                    continue
+
+                t_pm = float(t_med[cand])
+                left_bound = cand
+                while left_bound > snug_idx and t_med[left_bound - 1] <= t_pm:
+                    left_bound -= 1
+                left_min = float(np.min(t_med[left_bound : cand + 1]))
+
+                right_bound = cand
+                while right_bound < peak_idx and t_med[right_bound + 1] <= t_pm:
+                    right_bound += 1
+                if right_bound <= cand:
+                    continue
+                right_seg = t_med[cand : right_bound + 1]
+                rel_v = int(np.argmin(right_seg))
+                v = cand + rel_v
+                right_min = float(right_seg[rel_v])
+
+                valley_tol = max(0.005 * t_peak, 0.2)
+                t1_end = v
+                while t1_end < right_bound and t_med[t1_end + 1] <= right_min + valley_tol:
+                    t1_end += 1
+
+                # 若原始扭矩紧邻处更低，确保谷底点贴近真实谷底（绝不截断平底长塌陷）
+                v_lo = max(p + 1, t1_end - 1)
+                v_hi = min(peak_idx - 1, t1_end + 1)
+                if v_hi >= v_lo:
+                    t1_end_cand = v_lo + int(np.argmin(torque[v_lo : v_hi + 1]))
+                    if torque[t1_end_cand] <= right_min + valley_tol:
+                        t1_end = max(t1_end, t1_end_cand)
+
+                # 在真实谷底确定后，仅对跨过停枪角度上界的候选修正平顶肩部陡降边缘
+                cand_tp = t_p
+                if (
+                    angle_available
+                    and float(theta[t1_end] - theta[p]) > self.max_t1_stop_angle
+                ):
+                    onset_thresh = t_pm - max(0.03 * t_peak, 0.5)
+                    onset_hits = np.where(t_med[cand:v] >= onset_thresh)[0]
+                    if len(onset_hits) > 0:
+                        p_onset = cand + int(onset_hits[-1])
+                        dth_onset = float(theta[t1_end] - theta[p_onset])
+                        if self.min_t1_stop_angle <= dth_onset <= self.max_t1_stop_angle:
+                            p = p_onset
+                            cand_tp = max(t_p, float(torque[p]))
+
+                prominence = t_pm - max(left_min, right_min)
+                post_drop = t_pm - right_min
+
+                if prominence < prom_min or post_drop < drop_min:
+                    continue
+                if (
+                    t_med[min(t1_end, len(t_med) - 1)] >= 0.995 * t_pm
+                    and torque[t1_end] >= 0.995 * cand_tp
+                ):
+                    continue
+
+                if angle_available:
+                    dtheta_stop = float(theta[t1_end] - theta[p])
+                    if dtheta_stop < self.min_t1_stop_angle or dtheta_stop > self.max_t1_stop_angle:
+                        continue
+
+                candidates.append((p, t1_end, prominence, post_drop, cand_tp))
+
+            heavy_cands = [
+                c
+                for c in sorted(candidates, key=lambda x: x[0])
+                if c[3] >= max(0.15 * t_peak, 2.0) and (c[3] / max(c[4], 1e-6)) >= 0.35
+            ]
+            non_overlap_heavy: List[Tuple[int, int, float, float, float]] = []
+            last_end = -1
+            for c in heavy_cands:
+                if c[0] > last_end:
+                    non_overlap_heavy.append(c)
+                    last_end = c[1]
+
+            is_valid_staged_stops = (
+                len(non_overlap_heavy) == 2
+                and non_overlap_heavy[0][4] < 0.55 * t_peak
+                and non_overlap_heavy[1][4] >= 1.35 * non_overlap_heavy[0][4]
+                and non_overlap_heavy[1][4] <= 0.75 * t_peak
+                and self.process_mode != "single_step"
+            )
+
+            if candidates and (len(non_overlap_heavy) < 2 or is_valid_staged_stops):
+                best = max(candidates, key=lambda x: x[2])
+                t1_start_idx, t1_end_idx = best[0], best[1]
+                has_real_t1_stop = True
+                if is_valid_staged_stops:
+                    stop_windows = [(c[0], c[1]) for c in non_overlap_heavy]
+                else:
+                    stop_windows = [(t1_start_idx, t1_end_idx)]
+
+        t2_idx = peak_idx
+        t2_val = t_peak
+        if (peak_idx - t1_end_idx) >= 3:
+            t2_candidates = _find_local_maxima(t_med, t1_end_idx, peak_idx)
+            dip_min = max(0.01 * t_peak, 0.3)
+            for cand in reversed(t2_candidates):
+                lo = max(t1_end_idx + 1, cand - 1)
+                hi = min(peak_idx - 1, cand + 1)
+                q = lo + int(np.argmax(torque[lo : hi + 1]))
+                t_q = float(torque[q])
+                if t_q < 0.85 * t_peak or t_peak <= t_q * 1.005:
+                    continue
+                if float(np.min(torque[q : peak_idx + 1])) < t_q - dip_min:
+                    t2_idx = q
+                    t2_val = t_q
+                    break
+
+        return {
+            "snug_idx": int(snug_idx),
+            "snug_threshold": float(snug_thresh),
+            "t1_start_idx": int(t1_start_idx),
+            "t1_end_idx": int(t1_end_idx),
+            "has_real_t1_stop": bool(has_real_t1_stop),
+            "t1_source": "observed" if has_real_t1_stop else "virtual",
+            "stop_windows": stop_windows,
+            "t2_idx": int(t2_idx),
+            "peak_idx": int(peak_idx),
+            "T_peak": float(t_peak),
+            "T1s": float(torque[t1_start_idx]),
+            "T1e": float(torque[t1_end_idx]),
+            "T2": float(t2_val),
+            "theta_snug": float(theta[snug_idx]) if angle_available else None,
+            "theta_t1s": float(theta[t1_start_idx]) if angle_available else None,
+            "theta_t1e": float(theta[t1_end_idx]) if angle_available else None,
+            "theta_t2": float(theta[t2_idx]) if angle_available else None,
+            "theta_peak": float(theta[peak_idx]) if angle_available else None,
+            "active_length": int(n),
+        }
+
+    def preprocess_signals(
+        self, torque_data: List[float], angle_data: List[float]
+    ) -> Optional[Dict]:
+        """清洗、严格等长校验、角度归零、卸载/惯性滑行尾段剥离与关键点识别。"""
+        torque = self._clean_1d_signal(torque_data)
+        angle = self._clean_1d_signal(angle_data)
+        if torque is None or angle is None or len(torque) != len(angle):
+            return None
+
+        raw_len = len(torque)
+        theta = angle - angle[0]
+        angle_available = bool(np.ptp(theta) >= 1e-6)
+        raw_peak = float(np.max(torque))
+
+        shutoff_coast_deg = 0.0
+        if angle_available:
+            first = int(np.argmax(theta))
+            end = first + 1
+            peak_so_far = float(torque[first])
+            while end < raw_len and abs(float(theta[end] - theta[first])) <= 0.01:
+                if float(torque[end]) < 0.95 * peak_so_far:
+                    break
+                if float(torque[end]) > peak_so_far:
+                    peak_so_far = float(torque[end])
+                end += 1
+            active_end = first + int(np.argmax(torque[first:end])) + 1
+            if active_end < 10:
+                return None
+            torque = torque[:active_end]
+            theta = theta[:active_end]
+
+            pk = int(np.argmax(torque))
+            t_pk = float(torque[pk])
+            coast_deg = float(theta[-1] - theta[pk])
+            if (
+                pk < len(torque) - 1
+                and 0.0 <= coast_deg <= self.max_shutoff_coast_deg + 0.5
+                and t_pk > 1e-6
+                and pk >= 9
+            ):
+                post = torque[pk:]
+                rebound = float(np.max(post - np.minimum.accumulate(post)))
+                is_standard_coast = (
+                    coast_deg <= self.max_shutoff_coast_deg and rebound < 0.15 * t_pk
+                )
+                is_mild_extended_coast = (
+                    coast_deg > self.max_shutoff_coast_deg
+                    and rebound < 0.05 * t_pk
+                    and (t_pk - float(post[-1])) <= 0.15 * t_pk
+                )
+                if (is_standard_coast or is_mild_extended_coast) and float(post[-1]) <= 0.98 * t_pk:
+                    shutoff_coast_deg = coast_deg
+                    torque = torque[: pk + 1]
+                    theta = theta[: pk + 1]
+
+        if float(np.max(torque)) <= 1e-6 or float(np.ptp(torque)) < 1e-6:
+            return None
+
+        keypoints = self._detect_keypoints(torque, theta, angle_available)
+        keypoints.update(
+            active_end_idx=len(torque) - 1,
+            trimmed_sample_count=raw_len - len(torque),
+            raw_peak_torque=raw_peak,
+            shutoff_coast_deg=float(shutoff_coast_deg),
+        )
+        return {
+            "torque": torque,
+            "theta": theta,
+            "angle_available": angle_available,
+            "keypoints": keypoints,
+        }
+
+    def _count_negative_slope_runs(
+        self,
+        segments: List[Tuple[np.ndarray, np.ndarray]],
+        angle_available: bool,
+        noise_tol: float,
+    ) -> int:
+        total_runs = 0
+        for t_seg, th_seg in segments:
+            if len(t_seg) < 3:
+                continue
+            dt = np.diff(t_seg)
+            if angle_available:
+                dth = np.diff(th_seg)
+                is_neg = (dth > 1e-4) & (dt < -noise_tol)
+            else:
+                is_neg = dt < -noise_tol
+            if not np.any(is_neg):
+                continue
+            ext = np.concatenate([[False], is_neg, [False]])
+            bounds = np.diff(ext.astype(int))
+            for s, e in zip(np.where(bounds == 1)[0], np.where(bounds == -1)[0]):
+                if (e - s) >= 2:
+                    total_runs += 1
+        return int(total_runs)
+
+    def _compute_plateau(
+        self,
+        theta_seg: np.ndarray,
+        torque_seg: np.ndarray,
+        k2: Optional[float],
+    ) -> Tuple[Optional[float], Optional[float]]:
+        if k2 is None or k2 <= 0.0 or len(theta_seg) < 4:
+            return None, None
+        span_post_t1 = float(theta_seg[-1] - theta_seg[0])
+        if span_post_t1 < 0.2:
+            return None, None
+
+        step_angle = max(0.2, span_post_t1 / 40.0)
+        windows: List[Tuple[int, int, Optional[float]]] = []
+        n = len(theta_seg)
+        i = 0
+        while i < n - 2:
+            j = i + 2
+            while j < n - 1 and (theta_seg[j] - theta_seg[i]) < step_angle:
+                j += 1
+            windows.append((i, j, _ols_slope(theta_seg[i : j + 1], torque_seg[i : j + 1])))
+            if j >= n - 1:
+                break
+            i = j
+
+        if not windows or not any(s is not None for _, _, s in windows):
+            return None, None
+
+        slope_limit = 0.1 * k2
+        max_plat = 0.0
+        run_start: Optional[int] = None
+        run_end: Optional[int] = None
+        for ws, we, slope in windows:
+            if slope is not None and abs(slope) < slope_limit:
+                if run_start is None:
+                    run_start = ws
+                run_end = we
+            elif run_start is not None and run_end is not None:
+                max_plat = max(max_plat, float(theta_seg[run_end] - theta_seg[run_start]))
+                run_start = run_end = None
+        if run_start is not None and run_end is not None:
+            max_plat = max(max_plat, float(theta_seg[run_end] - theta_seg[run_start]))
+
+        l_plat = float(max(0.0, max_plat))
+        return l_plat, float(l_plat / span_post_t1)
+
+    def _analyze_s1_stall(
+        self,
+        torque: np.ndarray,
+        theta: np.ndarray,
+        segments: List[Tuple[int, int]],
+        t_peak: float,
+        angle_available: bool,
+    ) -> Tuple[int, float]:
+        if not angle_available or t_peak <= 1e-6:
+            return 0, 0.0
+
+        max_stall_len = 0
+        max_rise_ratio = 0.0
+        min_torque_rise = 0.15 * t_peak
+        for seg_start, seg_end in segments:
+            if seg_end - seg_start < 2:
+                continue
+            dth = np.diff(theta[seg_start : seg_end + 1])
+            stalled = dth <= 1e-4
+            if not np.any(stalled):
+                continue
+            ext = np.concatenate([[False], stalled, [False]])
+            bounds = np.diff(ext.astype(int))
+            for s, e in zip(np.where(bounds == 1)[0], np.where(bounds == -1)[0]):
+                rise = float(torque[seg_start + e] - torque[seg_start + s])
+                run_len = int(e - s)
+                if rise > min_torque_rise and run_len > max_stall_len:
+                    max_stall_len = run_len
+                    max_rise_ratio = float(rise / t_peak)
+        return max_stall_len, max_rise_ratio
+
+    def extract_features(self, bundle: Dict) -> Dict:
+        """提取 18 项过程特征、卡滞诊断量及两阶段检测结果字段。"""
+        torque: np.ndarray = bundle["torque"]
+        theta: np.ndarray = bundle["theta"]
+        angle_available: bool = bundle["angle_available"]
+        kp: Dict = bundle["keypoints"]
+
+        snug_idx = kp["snug_idx"]
+        t1_start_idx = kp["t1_start_idx"]
+        t1_end_idx = kp["t1_end_idx"]
+        has_real_t1_stop = kp["has_real_t1_stop"]
+        t2_idx = kp["t2_idx"]
+        peak_idx = kp["peak_idx"]
+        t_peak = kp["T_peak"]
+        t2_val = kp["T2"]
+
+        dtheta1 = float(theta[t1_start_idx] - theta[snug_idx]) if angle_available else None
+        dtheta2 = float(theta[t2_idx] - theta[t1_end_idx]) if angle_available else None
+        k2 = (
+            _ols_slope(theta[t1_end_idx : t2_idx + 1], torque[t1_end_idx : t2_idx + 1])
+            if angle_available
+            else None
+        )
+        g_min_s1 = (
+            _binned_min_slope(theta[snug_idx : t1_start_idx + 1], torque[snug_idx : t1_start_idx + 1], 8)
+            if angle_available
+            else None
+        )
+        g_min_s2 = (
+            _binned_min_slope(theta[t1_end_idx : t2_idx + 1], torque[t1_end_idx : t2_idx + 1], 10)
+            if angle_available
+            else None
+        )
+
+        a_min_s1: Optional[float] = None
+        if angle_available and (t1_start_idx - snug_idx) >= 3:
+            dth_s1 = np.diff(theta[snug_idx : t1_start_idx + 1])
+            if len(dth_s1) >= 3 and float(np.max(dth_s1)) > 0.0:
+                a_min_s1 = float(np.min(dth_s1))
+
+        rs_torque_mean: Optional[float] = None
+        rs_torque_std: Optional[float] = None
+        rs_sample_count = 0
+        if snug_idx > 0 and t2_val > 1e-6:
+            pre_snug = torque[:snug_idx]
+            rs_vals = pre_snug[pre_snug < 0.05 * t2_val]
+            rs_sample_count = int(len(rs_vals))
+            if rs_sample_count >= 1:
+                rs_torque_mean = float(np.mean(rs_vals))
+            if rs_sample_count >= 2:
+                rs_torque_std = float(np.std(rs_vals))
+
+        theta_snug = float(theta[snug_idx]) if angle_available else None
+
+        delta: Optional[float] = None
+        dtheta_stop: Optional[float] = None
+        if has_real_t1_stop and torque[t1_start_idx] > 1e-6:
+            delta = float((torque[t1_start_idx] - torque[t1_end_idx]) / torque[t1_start_idx] * 100.0)
+            if angle_available:
+                dtheta_stop = float(theta[t1_end_idx] - theta[t1_start_idx])
+
+        eta: Optional[float] = float((t_peak - t2_val) / t2_val * 100.0) if t2_val > 1e-6 else None
+        energy: Optional[float] = (
+            _trapezoid(torque[: peak_idx + 1], np.deg2rad(theta[: peak_idx + 1]))
+            if angle_available and peak_idx >= 2
+            else None
+        )
+
+        # stall_ranges 剔除 T1e -> 回载至 98% T1s 的弹性再加载段，避免硬连接停枪后 Δθ≈0° 误触发 REVIEW
+        stop_windows = kp.get("stop_windows") or (
+            [(t1_start_idx, t1_end_idx)] if has_real_t1_stop else []
+        )
+        if stop_windows:
+            stall_ranges: List[Tuple[int, int]] = []
+            cursor = snug_idx
+            for ws, we in sorted(stop_windows):
+                if ws > cursor:
+                    stall_ranges.append((cursor, ws))
+                reload_target = 0.98 * float(torque[ws])
+                rel = np.where(torque[we : peak_idx + 1] >= reload_target)[0]
+                cursor = (we + int(rel[0])) if len(rel) > 0 else peak_idx
+            if peak_idx > cursor:
+                stall_ranges.append((cursor, peak_idx))
+        else:
+            stall_ranges = [(snug_idx, peak_idx)]
+
+        if has_real_t1_stop:
+            full_segments = [
+                (torque[: t1_start_idx + 1], theta[: t1_start_idx + 1]),
+                (torque[t1_end_idx:], theta[t1_end_idx:]),
+            ]
+        else:
+            full_segments = [(torque, theta)]
+        n_rev = self._count_negative_slope_runs(full_segments, angle_available, noise_tol=0.02)
+
+        l_plat: Optional[float] = None
+        l_plat_ratio: Optional[float] = None
+        if angle_available and k2 is not None and k2 > 0.0:
+            l_plat, l_plat_ratio = self._compute_plateau(theta[t1_end_idx:], torque[t1_end_idx:], k2)
+
+        rho: Optional[float] = None
+        if angle_available and k2 is not None and k2 > 1e-6:
+            span_s2_peak = float(theta[peak_idx] - theta[t1_end_idx])
+            if span_s2_peak >= 0.5:
+                tail_theta_start = float(theta[peak_idx]) - 0.20 * span_s2_peak
+                th_s2_peak = theta[t1_end_idx : peak_idx + 1]
+                tq_s2_peak = torque[t1_end_idx : peak_idx + 1]
+                tail_mask = th_s2_peak >= tail_theta_start
+                if int(np.sum(tail_mask)) >= 2:
+                    k_tail = _ols_slope(th_s2_peak[tail_mask], tq_s2_peak[tail_mask])
+                    if k_tail is not None:
+                        rho = float(k_tail / k2)
+
+        r_ratio: Optional[float] = None
+        if dtheta1 is not None and dtheta2 is not None and (dtheta1 + dtheta2) > 0.0:
+            r_ratio = float(dtheta1 / (dtheta1 + dtheta2))
+
+        s1_stall_samples, s1_stall_torque_rise_ratio = self._analyze_s1_stall(
+            torque, theta, stall_ranges, t_peak, angle_available
+        )
+
+        features: Dict[str, Union[float, int, bool, str, List, Dict, None]] = {
+            "dtheta1": dtheta1,
+            "dtheta2": dtheta2,
+            "k2": k2,
+            "g_min_s1": g_min_s1,
+            "g_min_s2": g_min_s2,
+            "a_min_s1": a_min_s1,
+            "rs_torque_mean": rs_torque_mean,
+            "rs_torque_std": rs_torque_std,
+            "theta_snug": theta_snug,
+            "delta": delta,
+            "dtheta_stop": dtheta_stop,
+            "eta": eta,
+            "energy": energy,
+            "n_rev": n_rev,
+            "l_plat": l_plat,
+            "rho": rho,
+            "r_ratio": r_ratio,
+            "d2": None,
+            "l_plat_ratio": l_plat_ratio,
+            "rs_sample_count": rs_sample_count,
+            "s1_stall_samples": s1_stall_samples,
+            "s1_stall_torque_rise_ratio": s1_stall_torque_rise_ratio,
+            "peak_torque_raw": float(t_peak),
+            "t1_torque_raw": float(kp["T1s"]),
+            "t2_torque_raw": float(t2_val),
+            "has_real_t1_stop": bool(has_real_t1_stop),
+            "t1_source": "observed" if has_real_t1_stop else "virtual",
+            "stop_windows": kp.get("stop_windows", []),
+        }
+
+        torque_med = _median_filter_3(torque)
+        features.update(
+            extract_focused(
+                torque_med,
+                theta,
+                kp,
+                features,
+                limits=self.focused_limits,
+                single_drop=self.max_single_drop,
+                noise_floor=self.drop_noise_floor,
+                min_plateau_deg=self.min_plateau_angle,
+                max_plateau_deg=self.max_plateau_angle,
+                plateau_ratio=self.max_plateau_ratio,
+                require_stop=self.process_mode == "two_step",
+                min_stall_samples=self.min_stall_samples,
+                global_limits=self.global_limits,
+                process_mode=self.process_mode,
+            )
+        )
+        return features
+
+    def predict_single(
+        self, torque_data: List[float], angle_data: List[float]
+    ) -> Optional[Dict]:
+        """检测单条曲线；无效输入返回 None。"""
+        bundle = self.preprocess_signals(torque_data, angle_data)
+        if bundle is None:
+            return None
+        features = self.extract_features(bundle)
+        result = check_focused(features)
+        result["keypoints"] = bundle["keypoints"]
+        result["torque_trimmed"] = bundle["torque"]
+        result["theta_trimmed"] = bundle["theta"]
+        result["angle_available"] = bundle["angle_available"]
+        return result
+
+    def predict(self, curves: List[List[List[float]]]) -> List[Dict]:
+        """批量检测曲线，逐条隔离无效输入。格式: [[[torque], [angle]], ...]"""
+        results: List[Dict] = []
+        for i, curve in enumerate(curves):
+            valid_pair = isinstance(curve, (list, tuple)) and len(curve) == 2
+            result = self.predict_single(*curve) if valid_pair else None
+            if result is None:
+                rule = "invalid_curve" if valid_pair else "invalid_format"
+                reason = "曲线信号无效" if valid_pair else "数据格式异常"
+                logger.warning("曲线 %d：%s", i, reason)
+                result = {
+                    "status": "INVALID_DATA",
+                    "is_anomaly": True,
+                    "fault_codes": [],
+                    "fault_events": [],
+                    "violations": [
+                        {
+                            "rule": rule,
+                            "description": reason,
+                            "fault_hint": reason,
+                            "value": 0.0,
+                            "threshold": 0.0,
+                            "severity": "high",
+                        }
+                    ],
+                    "passed_rules": [],
+                    "skipped_rules": [],
+                    "diagnosis": [reason],
+                    "global_screen": None,
+                    "features": {},
+                }
+            results.append(result)
+        return results
+
+    def get_summary(self, results: List[Dict]) -> Dict:
+        """汇总状态计数、故障码计数、初筛命中数、违规与 N/A 覆盖率。"""
+        total = len(results)
+        anomalies = sum(1 for r in results if r.get("is_anomaly"))
+        status_counts = {k: 0 for k in ("OK", "NG", "REVIEW", "INVALID_DATA")}
+        fault_counts: Dict[str, int] = {}
+        violation_stats: Dict[str, int] = {}
+        diagnosis_stats: Dict[str, int] = {}
+        na_stats: Dict[str, int] = {k: 0 for k in PROCESS_FEATURE_KEYS}
+        gross_anomaly_count = 0
+
+        for r in results:
+            status_counts[r.get("status", "NG" if r.get("is_anomaly") else "OK")] += 1
+            gs = r.get("global_screen")
+            if gs and gs.get("is_gross_anomaly"):
+                gross_anomaly_count += 1
+            for code in r.get("fault_codes", []):
+                fault_counts[code] = fault_counts.get(code, 0) + 1
+            for v in r.get("violations", []):
+                rn = v["rule"]
+                violation_stats[rn] = violation_stats.get(rn, 0) + 1
+            for d in r.get("diagnosis", []):
+                if d != "正常":
+                    diagnosis_stats[d] = diagnosis_stats.get(d, 0) + 1
+            feats = r.get("features", {})
+            for k in PROCESS_FEATURE_KEYS:
+                if feats.get(k) is None:
+                    na_stats[k] += 1
+
+        return {
+            "total_curves": total,
+            "status_counts": status_counts,
+            "fault_counts": fault_counts,
+            "gross_anomaly_count": gross_anomaly_count,
+            "normal_count": total - anomalies,
+            "anomaly_count": anomalies,
+            "anomaly_rate": anomalies / total if total > 0 else 0.0,
+            "violation_stats": violation_stats,
+            "diagnosis_stats": diagnosis_stats,
+            "na_stats": na_stats,
+        }
+
+
+class CurvePredictor:
+    """统一批量预测封装：提供确定性连续评分、predict() 与 predict_detailed()。"""
+
+    def __init__(self, safety_threshold: float = 0.5768, **detector_kwargs):
+        self.safety_threshold = float(safety_threshold)
+        if not 0.0 < self.safety_threshold < 1.0:
+            raise ValueError("safety_threshold 必须在 (0, 1) 之间")
+        self.detector = CurveDetector(**detector_kwargs)
+
+    def _compute_score(self, result: Dict) -> float:
+        """按最强独立事件相对阈值倍数映射至 [0, 1]（非概率；REVIEW 与无效保守拦截）。"""
+        if result["status"] == "INVALID_DATA":
+            return 1.0
+        if result["status"] == "REVIEW":
+            return self.safety_threshold
+        if not result.get("is_anomaly", False):
+            return min(0.01, self.safety_threshold * 0.5)
+        violations = result.get("violations", [])
+        strength = max(e["value"] / max(e["threshold"], 1e-6) for e in violations)
+        return float(1.0 - (1.0 - self.safety_threshold) / (1.0 + strength))
+
+    def predict_detailed(self, curves) -> Dict:
+        if not curves:
+            logger.warning("输入曲线为空")
+            return {
+                "threshold": self.safety_threshold,
+                "recon_errors": [],
+                "results": [],
+                "summary": self.detector.get_summary([]),
+            }
+        results = self.detector.predict(curves)
+        summary = self.detector.get_summary(results)
+        scores = [self._compute_score(r) for r in results]
+        logger.info("预测完成(V%s): %d条曲线 %s", __version__, len(curves), summary["status_counts"])
+        if summary["fault_counts"]:
+            logger.info("故障码分布: %s", summary["fault_counts"])
+        return {
+            "threshold": self.safety_threshold,
+            "recon_errors": scores,
+            "results": results,
+            "summary": summary,
+        }
+
+    def predict(self, curves) -> Dict:
+        detailed = self.predict_detailed(curves)
+        return {
+            "threshold": detailed["threshold"],
+            "recon_errors": detailed["recon_errors"],
+        }
+
+
+def demo() -> None:
+    """运行 6 组代表性物理场景（正常单/两步 + 01/02/03/05）验证端到端确定性。"""
+    def _single_normal():
+        a = np.concatenate([np.linspace(0.0, 220.0, 120), np.linspace(220.0, 310.0, 180)[1:]])
+        t = np.concatenate([np.full(120, 0.4), np.linspace(0.4, 100.0, 180)[1:]])
+        return [t.tolist(), a.tolist()]
+
+    def _two_step_normal():
+        a = np.concatenate([
+            np.linspace(0.0, 180.0, 80),
+            np.linspace(180.0, 220.0, 60)[1:],
+            np.linspace(220.0, 221.0, 15)[1:],
+            np.linspace(221.0, 275.0, 80)[1:],
+        ])
+        t = np.concatenate([
+            np.full(80, 0.5),
+            np.linspace(0.5, 45.0, 60)[1:],
+            np.linspace(45.0, 22.5, 15)[1:],
+            np.linspace(22.5, 100.0, 80)[1:],
+        ])
+        return [t.tolist(), a.tolist()]
+
+    def _yielding():
+        a = np.concatenate([
+            np.linspace(0.0, 180.0, 80),
+            np.linspace(180.0, 230.0, 70)[1:],
+            np.linspace(230.0, 248.0, 50)[1:],
+        ])
+        t = np.concatenate([
+            np.full(80, 0.4),
+            np.linspace(0.4, 90.0, 70)[1:],
+            np.linspace(90.0, 91.2, 50)[1:],
+        ])
+        return [t.tolist(), a.tolist()]
+
+    def _false_snug():
+        a = np.concatenate([
+            np.linspace(0.0, 150.0, 60),
+            np.linspace(150.0, 210.0, 90)[1:],
+            np.linspace(210.0, 260.0, 70)[1:],
+        ])
+        t = np.concatenate([
+            np.full(60, 0.4),
+            np.linspace(0.4, 38.0, 30),
+            np.linspace(38.0, 16.0, 30),
+            np.linspace(16.0, 42.0, 29),
+            np.linspace(42.0, 100.0, 70)[1:],
+        ])
+        return [t.tolist(), a.tolist()]
+
+    def _stick_slip():
+        a = np.concatenate([np.linspace(0.0, 160.0, 60), np.linspace(160.0, 260.0, 180)[1:]])
+        base = np.linspace(0.5, 100.0, 180)[1:]
+        osc = 9.0 * np.sin(np.linspace(0.0, 10.0 * np.pi, len(base)))
+        t = np.concatenate([np.full(60, 0.5), np.maximum(0.2, base + osc)])
+        return [t.tolist(), a.tolist()]
+
+    def _stripping():
+        a = np.linspace(0.0, 340.0, 260)
+        t = np.concatenate([np.full(60, 0.4), np.linspace(0.4, 100.0, 100), np.linspace(100.0, 50.0, 100)])
+        return [t.tolist(), a.tolist()]
+
+    cases = [
+        ("正常-单步拧紧", _single_normal(), "OK", []),
+        ("正常-两步拧紧(含T1停枪)", _two_step_normal(), "OK", []),
+        ("01-屈服/压溃/跟转", _yielding(), "NG", ["01"]),
+        ("02-认帽/脱帽", _false_snug(), "NG", ["02"]),
+        ("03-粘滑/尖叫", _stick_slip(), "NG", ["03"]),
+        ("05-滑扣/滑帽", _stripping(), "NG", ["05"]),
+    ]
+
+    predictor = CurvePredictor()
+    curves = [c[1] for c in cases]
+    out1 = predictor.predict_detailed(curves)
+    out2 = predictor.predict(curves)
+    assert out1["recon_errors"] == out2["recon_errors"], "评分非确定性"
+
+    print(f"\nCurveRules V{__version__} 两阶段检测场景演示")
+    print("=" * 72)
+    for (name, _, exp_st, exp_codes), r, score in zip(cases, out1["results"], out1["recon_errors"]):
+        ok = (r["status"] == exp_st and r["fault_codes"] == exp_codes)
+        flag = "PASS" if ok else "FAIL"
+        print(f"[{flag}] {name:<22} | 状态={r['status']:<2} | 故障码={str(r['fault_codes']):<6} | 分数={score:.4f} | 诊断={', '.join(r['diagnosis'])}")
+        assert ok, f"{name} 不符合预期: {r}"
+    print("✅ 全部 6 组核心场景通过，评分 100% 确定性。")
+
+
+if __name__ == "__main__":
+    demo()

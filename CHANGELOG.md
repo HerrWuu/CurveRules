@@ -4,6 +4,19 @@
 
 ---
 
+## [V2.0.4-clean] - 2026-12-23 · 零遗留清理与模块重构
+
+彻底移除全部旧版规则、兼容模式代码、历史脚本、旧测试、旧报告与参考素材，仓库精简为仅保留当前 V2.0.4 两阶段方案（8 个文件）：
+
+- **全新精简核心入口**：
+  - 新增 [curve_detector.py](curve_detector.py)（`CurveDetector`、`CurvePredictor`、`PROCESS_FEATURE_KEYS`、`__version__ = "2.0.4"` 与内置 `demo()`），完整承接 V2.0.4 `focused` 预处理、`T1`/`stop_windows` 识别、18 项过程特征提取及确定性评分；完全移除 `legacy` 12 规则与 V1.0 归一化兼容分支，并已与清理前的 V2.0.4 `focused` 模式完成 14 条曲线 × 3 种工艺模式的 100% 逐字段等价验证。
+  - 保留 [focused_rules.py](focused_rules.py)（核心逻辑未改动）与最新离线报告 [reports/ok_alarms_report_v204.html](reports/ok_alarms_report_v204.html)。
+  - 新增 [test_detector.py](test_detector.py)（34 项纯 NumPy + `unittest` 回归测试，覆盖四类故障、采样密度、输入隔离、`N/A` 语义及 V2.0.2–V2.0.4 实测形态）。
+- **已删除的旧文件**：全部旧规则与工具脚本（`rulesCY.py`、`RulesPredict.py`、`test_rules.py`、`inference_curves.py`、`export_curves_to_csv.py`、`infertools/`、`data.csv`）、旧测试与中间文档（`test_v2_rules.py`、`test_backtest.py`、`test_focused_rules.py`、`plot_examples.py`、`PLAN.md`）、旧版报告 `reports/ok_alarms_report_v203.html`、`examples/` 及说明书 HTML。
+- **文档更新**：同步重写 [README.md](README.md) 与 [HANDOFF.md](HANDOFF.md) 以匹配当前精简架构。
+
+---
+
 ## [V2.0.4] - 2026-12-23 · 基于 113 条工具 OK 报警审查报告的误报修正
 
 逐条审查 `reports/ok_alarms_report_v203.html` 中的全部 113 条 `NG` 与 7 条 `REVIEW` 工具 OK 曲线，针对确认的 6 类算法误报根因进行修正（不依赖 ClickHouse 预计算表，仅基于 InfluxDB `db_ts.history` 原始时序曲线验证）：
