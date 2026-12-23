@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# macOS
+.DS_Store
+
+# Local databases, compressed transfers & batch plot outputs
+*.db
+*.sqlite
+*.sqlite3
+*.gz
+false_positives/

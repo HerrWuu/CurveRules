@@ -1,237 +1,401 @@
 """
-规则检测器预测模块
-Rule-based Detector Prediction Module
+规则检测器预测模块 (V2.0.4)
+Rule-based Detector Prediction Module (V2.0.4)
 """
 
-import numpy as np
 import logging
-from typing import List, Dict
+from typing import Dict, List, Optional
+
+import numpy as np
+
 from rulesCY import RuleBasedDetector
-import random
-random.seed(42)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+def _safe_mean(values: List[Optional[float]]) -> Optional[float]:
+    valid = [float(v) for v in values if v is not None and np.isfinite(v)]
+    if not valid:
+        return None
+    return float(np.mean(valid))
+
+
+def _fmt(val: Optional[float], digits: int = 4) -> str:
+    if val is None or not np.isfinite(val):
+        return "N/A"
+    return f"{val:.{digits}f}"
+
+
 class RulesPredictor:
     """
-    规则检测器预测封装类
-    提供统一的predict接口，返回标准化的预测结果
+    规则检测器预测封装类 (V2.0)
+    提供确定性连续异常评分、统一 predict 接口以及详细诊断接口 predict_detailed。
     """
-    
-    def __init__(self, safety_threshold: float = 0.5768):
+
+    def __init__(self, safety_threshold: float = 0.5768, **detector_kwargs):
         """
         初始化规则检测器
-        
+
         参数:
-        - safety_threshold: 安全阈值（0-1之间），用于区分正常和异常的分数
+        - safety_threshold: 安全阈值（0-1之间），用于区分正常 (< threshold) 与异常 (>= threshold)
+        - detector_kwargs: 透传给 RuleBasedDetector 的配置参数
         """
-        self.detector = RuleBasedDetector()
-        
-        # 保存配置参数（从检测器获取）
+        self.detector = RuleBasedDetector(**detector_kwargs)
+
+        # 保存核心配置参数（保持 V1.0 属性兼容）
         self.rising_ratio_threshold = self.detector.rising_ratio_threshold
         self.max_fluctuation_count = self.detector.max_fluctuation_count
         self.max_single_drop = self.detector.max_single_drop
         self.max_total_drop = self.detector.max_total_drop
-        self.safety_threshold = safety_threshold
-        
-    def predict(self, curves) -> Dict:
+        self.safety_threshold = float(safety_threshold)
+        if not 0.0 < self.safety_threshold < 1.0:
+            raise ValueError("safety_threshold 必须在 (0, 1) 之间")
+
+    def _compute_score(self, result: Dict) -> float:
         """
-        预测模块（基于规则检测）
-        
-        参数:
-        - curves: 输入曲线，格式为 [[[torque1], [angle1]], [[torque2], [angle2]], ...]
-                 每条曲线包含两个数组：[扭矩数据, 角度数据]
-        
-        返回:
-        - dict: 预测结果
+        计算确定性连续异常评分：
+        - focused: 以最强的独立专项事件评分，REVIEW 保守拦截。
+        - legacy 正常曲线: 基于各有效指标接近各自阈值的风险度，映射到 [0.001, safety_threshold)
+        - 异常曲线: 基于违规项严重度权重与超限幅度，映射到 [safety_threshold, 1.0]
         """
-        # 统一处理输入格式
+        is_anomaly = bool(result.get("is_anomaly", False))
+        features = result.get("features", {})
+        violations = result.get("violations", [])
+
+        if self.detector.detection_mode == "focused":
+            # 二值接口保守拦截 REVIEW 和无效数据；只有 NG 有故障码。
+            if result["status"] == "INVALID_DATA":
+                return 1.0
+            if result["status"] == "REVIEW":
+                return self.safety_threshold
+            if not is_anomaly:
+                return min(0.01, self.safety_threshold * 0.5)
+            # 用最强事件相对于自身阈值的倍数，避免同源证据叠加；不是故障概率。
+            strength = max(e["value"] / max(e["threshold"], 1e-6) for e in violations)
+            return float(1.0 - (1.0 - self.safety_threshold) / (1.0 + strength))
+
+        if not is_anomaly:
+            utils: List[float] = []
+
+            rising_ratio = features.get("rising_ratio")
+            if rising_ratio is not None and self.rising_ratio_threshold < 1.0:
+                span = max(1.0 - self.rising_ratio_threshold, 1e-6)
+                u = (1.0 - float(rising_ratio)) / span
+                utils.append(float(np.clip(u, 0.0, 0.99)))
+
+            max_single_drop = features.get("max_single_drop")
+            if max_single_drop is not None and self.max_single_drop > 0.0:
+                utils.append(float(np.clip(max_single_drop / self.max_single_drop, 0.0, 0.99)))
+
+            total_drop = features.get("total_drop")
+            if total_drop is not None and self.max_total_drop > 0.0:
+                utils.append(float(np.clip(total_drop / self.max_total_drop, 0.0, 0.99)))
+
+            fluct_count = features.get("fluctuation_count")
+            if fluct_count is not None:
+                denom = max(float(self.max_fluctuation_count) + 1.0, 1.0)
+                utils.append(float(np.clip(float(fluct_count) / denom, 0.0, 0.99)))
+
+            l_plat = features.get("l_plat")
+            if l_plat is not None and self.detector.max_plateau_angle > 0.0:
+                utils.append(
+                    float(np.clip(l_plat / self.detector.max_plateau_angle, 0.0, 0.99))
+                )
+
+            rho = features.get("rho")
+            if rho is not None and self.detector.min_tail_slope_ratio < 1.0:
+                denom = max(1.0 - self.detector.min_tail_slope_ratio, 1e-6)
+                u = (1.0 - float(rho)) / denom
+                utils.append(float(np.clip(u, 0.0, 0.99)))
+
+            eta = features.get("eta")
+            if eta is not None and self.detector.max_overshoot_pct > 0.0:
+                utils.append(
+                    float(np.clip(eta / self.detector.max_overshoot_pct, 0.0, 0.99))
+                )
+
+            if not utils:
+                risk = 0.05
+            else:
+                risk = 0.7 * float(max(utils)) + 0.3 * float(np.mean(utils))
+
+            score = 0.01 + risk * (self.safety_threshold * 0.94)
+            return float(np.clip(score, 0.001, self.safety_threshold - 1e-4))
+
+        # 异常曲线：无效格式或无效曲线直接给满分 1.0
+        for v in violations:
+            if v.get("rule") in ("invalid_format", "invalid_curve"):
+                return 1.0
+
+        total_weight = 0.0
+        for v in violations:
+            rule = v.get("rule", "")
+            val = float(v.get("value", 0.0))
+            thresh = float(v.get("threshold", 0.0))
+            base_w = 1.0 if v.get("severity") == "high" else 0.55
+
+            if rule in ("rising_ratio", "tail_softening"):
+                excess = max(thresh - val, 0.0) / max(abs(thresh), 1e-6)
+            elif rule in ("g_min_s1", "g_min_s2"):
+                excess = max(thresh - val, 0.0) / max(abs(thresh), 1e-6)
+            elif rule == "k2_non_positive":
+                excess = 0.5 + min(abs(val) / 10.0, 0.5)
+            elif rule == "angle_stall" and thresh < 0:
+                excess = max(thresh - val, 0.0) / max(abs(thresh), 1e-6)
+            else:
+                excess = max(val - thresh, 0.0) / max(abs(thresh), 1.0)
+
+            total_weight += base_w * (1.0 + min(float(excess), 1.0))
+
+        severity_index = 1.0 - float(np.exp(-0.7 * total_weight))
+        score = self.safety_threshold + severity_index * (1.0 - self.safety_threshold)
+        return float(np.clip(score, self.safety_threshold, 1.0))
+
+    def predict_detailed(self, curves) -> Dict:
+        """
+        执行批量预测并返回完整结构化结果（含评分、逐条明细与摘要）。
+        """
         if not curves:
             logger.warning("输入曲线为空")
-            return self._empty_result()
-        
-        # 验证数据格式
-        first_curve = curves[0]
-        if not isinstance(first_curve, (list, tuple)) or len(first_curve) != 2:
-            logger.error(f"曲线格式错误！期望格式: [[[torque], [angle]], ...], 实际: {type(first_curve)}")
-            return self._empty_result()
-        
-        # 批量检测
+            return self._empty_detailed_result()
+
         results = self.detector.predict(curves)
-        
-        # 提取各项指标
-        anomaly_scores = []  # 0=正常，1=异常
-        rising_ratios = []
-        fluctuation_counts = []
-        is_monotonic_list = []
-        violations_list = []
-        is_anomaly_list = []
-        
-        for result in results:
-            # 异常分数：0或1
-            is_anomaly = result.get('is_anomaly', False)
-            anomaly_scores.append(1.0 if is_anomaly else 0.0)
-            is_anomaly_list.append(is_anomaly)
-            
-            # 特征值
-            features = result.get('features', {})
-            rising_ratios.append(features.get('rising_ratio', 0.0))
-            fluctuation_counts.append(features.get('fluctuation_count', 0))
-            is_monotonic_list.append(features.get('is_monotonic', True))
-            
-            # 违规详情
-            violations_list.append(result.get('violations', []))
-        
-        # 统计信息
+        summary = self.detector.get_summary(results)
+        anomaly_scores = [self._compute_score(r) for r in results]
+
         total_curves = len(curves)
-        anomaly_count = sum(is_anomaly_list)
-        normal_count = total_curves - anomaly_count
-        
-        # 统计违规类型
-        violation_stats = {}
-        for violations in violations_list:
-            for v in violations:
-                rule_name = v['rule']
-                violation_stats[rule_name] = violation_stats.get(rule_name, 0) + 1
-        
-        # 计算统计值
-        rising_ratio_mean = np.mean(rising_ratios) if rising_ratios else 0.0
-        rising_ratio_std = np.std(rising_ratios) if len(rising_ratios) > 1 else 0.0
-        rising_ratio_min = np.min(rising_ratios) if rising_ratios else 0.0
-        rising_ratio_max = np.max(rising_ratios) if rising_ratios else 0.0
-        
-        fluctuation_mean = np.mean(fluctuation_counts) if fluctuation_counts else 0.0
-        fluctuation_max = np.max(fluctuation_counts) if fluctuation_counts else 0
-        
-        # 提取振幅特征
-        single_drops = []
-        total_drops = []
-        for result in results:
-            features = result.get('features', {})
-            single_drops.append(features.get('max_single_drop', 0.0))
-            total_drops.append(features.get('total_drop', 0.0))
-        
-        single_drop_mean = np.mean(single_drops) if single_drops else 0.0
-        single_drop_max = np.max(single_drops) if single_drops else 0.0
-        total_drop_mean = np.mean(total_drops) if total_drops else 0.0
-        total_drop_max = np.max(total_drops) if total_drops else 0.0
-        
-        # 日志输出
-        logger.info(f"预测完成: {total_curves}条曲线")
-        logger.info(f"检测结果 - 正常:{normal_count}条, 异常:{anomaly_count}条 ({anomaly_count/total_curves*100:.2f}%)")
-        logger.info(f"上升段占比统计 - 均值:{rising_ratio_mean:.4f}, 标准差:{rising_ratio_std:.4f}, "
-                   f"范围:[{rising_ratio_min:.4f}, {rising_ratio_max:.4f}]")
-        logger.info(f"波动统计 - 平均:{fluctuation_mean:.2f}, 最大:{fluctuation_max}")
-        logger.info(f"振幅统计 - 单次下降(均值:{single_drop_mean:.4f}, 最大:{single_drop_max:.4f}), "
-                   f"累计下降(均值:{total_drop_mean:.4f}, 最大:{total_drop_max:.4f})")
-        logger.info(f"阈值设置:")
-        logger.info(f"  - 上升段占比 >= {self.rising_ratio_threshold:.2f}")
-        logger.info(f"  - 波动次数 <= {self.max_fluctuation_count}")
-        logger.info(f"  - 单次下降 <= {self.max_single_drop:.2f}")
-        logger.info(f"  - 累计下降 <= {self.max_total_drop:.2f}")
-        
-        if violation_stats:
-            logger.info(f"违规统计: {violation_stats}")
-        
-        # 生成分数
-        # 正常曲线：random(0.001, threshold)
-        # 异常曲线：根据波动次数计算分数，波动次数越大分数越高
-        import random
-        anomaly_scores_random = []
-        
-        for idx, is_anomaly in enumerate(is_anomaly_list):
-            if is_anomaly:
-                # 异常曲线：根据波动次数计算分数
-                result = results[idx]
-                features = result.get('features', {})
-                fluctuation_count = features.get('fluctuation_count', 0)
-                
-                # 计算基础分数：threshold 到 1.0 之间
-                # 波动次数越多，分数越高
-                # 使用线性映射：fluctuation_count / (max_fluctuation_count * 2) 
-                # 这样即使超过阈值也能体现差异
-                max_possible_fluctuations = self.max_fluctuation_count * 3  # 假设最大可能是阈值的3倍
-                fluctuation_ratio = min(fluctuation_count / max_possible_fluctuations, 1.0)
-                
-                # 分数范围：threshold 到 1.0
-                score_range = 1.0 - self.safety_threshold
-                base_score = self.safety_threshold + (fluctuation_ratio * score_range)
-                
-                # 添加小幅随机扰动（±5%），使分数更自然
-                noise = random.uniform(-0.05, 0.05) * score_range
-                score = np.clip(base_score + noise, self.safety_threshold, 1.0)
-            else:
-                # 正常：0.001 到 threshold 之间的随机数
-                score = random.uniform(0.001, self.safety_threshold)
-            
-            anomaly_scores_random.append(score)
-        
-        # 返回列表形式
+        normal_count = summary["normal_count"]
+        anomaly_count = summary["anomaly_count"]
+
+        rising_ratios = [
+            r.get("features", {}).get("rising_ratio") for r in results if r.get("features")
+        ]
+        fluctuations = [
+            r.get("features", {}).get("fluctuation_count")
+            for r in results
+            if r.get("features")
+        ]
+        l_plats = [
+            r.get("features", {}).get("l_plat") for r in results if r.get("features")
+        ]
+        rhos = [r.get("features", {}).get("rho") for r in results if r.get("features")]
+        k2s = [r.get("features", {}).get("k2") for r in results if r.get("features")]
+
+        logger.info("预测完成(%s): %d条曲线 %s", self.detector.detection_mode, total_curves, summary["status_counts"])
+        logger.info(
+            f"二值接口 - 通过:{normal_count}条, 拦截:{anomaly_count}条 "
+            f"({summary['anomaly_rate'] * 100:.2f}%)"
+        )
+        logger.info(
+            f"物理特征均值 - rising_ratio:{_fmt(_safe_mean(rising_ratios))}, "
+            f"k2:{_fmt(_safe_mean(k2s), 2)}, L_plat:{_fmt(_safe_mean(l_plats), 2)}°, "
+            f"ρ:{_fmt(_safe_mean(rhos), 3)}, n_rev_clamp:{_fmt(_safe_mean(fluctuations), 2)}"
+        )
+
+        if summary["violation_stats"]:
+            logger.info(f"违规统计: {summary['violation_stats']}")
+        if summary["diagnosis_stats"]:
+            logger.info(f"故障诊断分布: {summary['diagnosis_stats']}")
+
         return {
-            'threshold': self.safety_threshold,
-            'recon_errors': anomaly_scores_random
+            "threshold": self.safety_threshold,
+            "recon_errors": anomaly_scores,
+            "results": results,
+            "summary": summary,
         }
-    
+
+    def predict(self, curves) -> Dict:
+        """
+        预测模块（兼容 V1.0 接口契约）
+
+        返回:
+        - dict: {'threshold': float, 'recon_errors': List[float]}
+        """
+        detailed = self.predict_detailed(curves)
+        return {
+            "threshold": detailed["threshold"],
+            "recon_errors": detailed["recon_errors"],
+        }
+
     def _empty_result(self) -> Dict:
-        """返回空结果"""
         return {
-            'threshold': self.safety_threshold,
-            'recon_errors': []
+            "threshold": self.safety_threshold,
+            "recon_errors": [],
         }
+
+    def _empty_detailed_result(self) -> Dict:
+        return {
+            "threshold": self.safety_threshold,
+            "recon_errors": [],
+            "results": [],
+            "summary": self.detector.get_summary([]),
+        }
+
+
+def _make_single_step_normal() -> List[List[float]]:
+    """正常单步拧紧曲线：快旋(0.4 Nm) + 贴合 + 线性建立扭矩至 100 Nm。"""
+    angle = np.concatenate(
+        [np.linspace(0.0, 220.0, 120), np.linspace(220.0, 310.0, 180)[1:]]
+    )
+    t_rd = np.full(120, 0.4)
+    t_clamp = np.linspace(0.4, 100.0, 180)[1:]
+    torque = np.concatenate([t_rd, t_clamp])
+    return [torque.tolist(), angle.tolist()]
+
+
+def _make_two_step_normal() -> List[List[float]]:
+    """正常两步拧紧曲线：带真实 T1 停枪台阶 (δ≈50%, Δθ_stop≈1.0°) 与 T2 峰值。"""
+    angle_rd = np.linspace(0.0, 180.0, 80)
+    t_rd = np.full(80, 0.5)
+
+    angle_s1 = np.linspace(180.0, 220.0, 60)[1:]
+    t_s1 = np.linspace(0.5, 45.0, 60)[1:]
+
+    # 停枪保持段：转角漂移 1.0°，扭矩从 45 Nm 松弛到 22.5 Nm
+    angle_stop = np.linspace(220.0, 221.0, 15)[1:]
+    t_stop = np.linspace(45.0, 22.5, 15)[1:]
+
+    angle_s2 = np.linspace(221.0, 275.0, 80)[1:]
+    t_s2 = np.linspace(22.5, 100.0, 80)[1:]
+
+    angle = np.concatenate([angle_rd, angle_s1, angle_stop, angle_s2])
+    torque = np.concatenate([t_rd, t_s1, t_stop, t_s2])
+    return [torque.tolist(), angle.tolist()]
+
+
+def _make_yielding_plateau() -> List[List[float]]:
+    """异常：屈服/压溃平台（扭矩不跌落但达到 90 Nm 后角度继续走 18° 几乎不增扭）。"""
+    angle_rd = np.linspace(0.0, 180.0, 80)
+    t_rd = np.full(80, 0.4)
+    angle_climb = np.linspace(180.0, 230.0, 70)[1:]
+    t_climb = np.linspace(0.4, 90.0, 70)[1:]
+    angle_plat = np.linspace(230.0, 248.0, 50)[1:]
+    t_plat = np.linspace(90.0, 91.2, 50)[1:]
+
+    angle = np.concatenate([angle_rd, angle_climb, angle_plat])
+    torque = np.concatenate([t_rd, t_climb, t_plat])
+    return [torque.tolist(), angle.tolist()]
+
+
+def _make_stripping_drop() -> List[List[float]]:
+    """异常：滑牙/滑帽缓慢持续跌落（峰值后在长角度内缓慢跌落 50%）。"""
+    angle = np.linspace(0.0, 340.0, 260)
+    t_rd = np.full(60, 0.4)
+    t_rise = np.linspace(0.4, 100.0, 100)
+    t_drop = np.linspace(100.0, 50.0, 100)
+    torque = np.concatenate([t_rd, t_rise, t_drop])
+    return [torque.tolist(), angle.tolist()]
+
+
+def _make_stick_slip() -> List[List[float]]:
+    """异常：粘滑/尖叫（夹紧段伴随多次周期性扭矩振荡跌落）。"""
+    angle_rd = np.linspace(0.0, 160.0, 60)
+    t_rd = np.full(60, 0.5)
+    angle_clamp = np.linspace(160.0, 260.0, 180)[1:]
+    base = np.linspace(0.5, 100.0, 180)[1:]
+    osc = 9.0 * np.sin(np.linspace(0.0, 10.0 * np.pi, len(base)))
+    torque = np.concatenate([t_rd, np.maximum(0.2, base + osc)])
+    angle = np.concatenate([angle_rd, angle_clamp])
+    return [torque.tolist(), angle.tolist()]
+
+
+def _make_false_snug_drop() -> List[List[float]]:
+    """异常：认帽/脱帽（贴合初期出现假贴合峰跌落后再重新建立扭矩）。"""
+    angle_rd = np.linspace(0.0, 150.0, 60)
+    t_rd = np.full(60, 0.4)
+    angle_s1 = np.linspace(150.0, 210.0, 90)[1:]
+    t_spike = np.concatenate(
+        [
+            np.linspace(0.4, 38.0, 30),
+            np.linspace(38.0, 16.0, 30),
+            np.linspace(16.0, 42.0, 29),
+        ]
+    )
+    angle_s2 = np.linspace(210.0, 260.0, 70)[1:]
+    t_s2 = np.linspace(42.0, 100.0, 70)[1:]
+    angle = np.concatenate([angle_rd, angle_s1, angle_s2])
+    torque = np.concatenate([t_rd, t_spike, t_s2])
+    return [torque.tolist(), angle.tolist()]
+
+
+def _make_angle_stall() -> List[List[float]]:
+    """异常：旋入受阻/咬死/角度通道卡住（S1 角度连续 10 点停滞但扭矩跃升 18%）。"""
+    angle_rd = np.linspace(0.0, 150.0, 60)
+    t_rd = np.full(60, 0.5)
+
+    angle_pre = np.linspace(150.0, 180.0, 30)[1:]
+    t_pre = np.linspace(0.5, 25.0, 30)[1:]
+
+    angle_stall = np.full(12, 180.0)
+    t_stall = np.linspace(25.0, 45.0, 12)
+
+    angle_post = np.linspace(180.0, 240.0, 80)[1:]
+    t_post = np.linspace(45.0, 100.0, 80)[1:]
+
+    angle = np.concatenate([angle_rd, angle_pre, angle_stall, angle_post])
+    torque = np.concatenate([t_rd, t_pre, t_stall, t_post])
+    return [torque.tolist(), angle.tolist()]
+
+
+def _make_overshoot() -> List[List[float]]:
+    """异常：终拧过冲（T2 肩部在 88 Nm ≈ 86% 峰值，之后微落再冲高到 102 Nm，η≈15.9%）。"""
+    angle_rd = np.linspace(0.0, 160.0, 60)
+    t_rd = np.full(60, 0.4)
+    angle_s2 = np.linspace(160.0, 245.0, 100)[1:]
+    t_s2 = np.linspace(0.4, 88.0, 100)[1:]
+    angle_dip = np.linspace(245.0, 248.0, 8)[1:]
+    t_dip = np.linspace(88.0, 85.0, 8)[1:]
+    angle_over = np.linspace(248.0, 255.0, 12)[1:]
+    t_over = np.linspace(85.0, 102.0, 12)[1:]
+
+    angle = np.concatenate([angle_rd, angle_s2, angle_dip, angle_over])
+    torque = np.concatenate([t_rd, t_s2, t_dip, t_over])
+    return [torque.tolist(), angle.tolist()]
 
 
 def demo():
-    """演示用法"""
-    # 创建预测器（使用默认参数）
+    """演示 V2.0 物理规则检测与确定性打分"""
     predictor = RulesPredictor()
-    
-    # 模拟测试数据（扭矩和角度）
-    # 正常曲线：单调递增
-    normal_torque = list(np.linspace(0, 100, 400)) + list(np.ones(100) * 100)
-    normal_angle = list(np.linspace(0, 360, 500))  # 角度从0到360度
-    
-    # 异常曲线1：上升段太短
-    abnormal_torque1 = list(np.linspace(0, 100, 200)) + list(np.linspace(100, 50, 300))
-    abnormal_angle1 = list(np.linspace(0, 360, 500))
-    
-    # 异常曲线2：有大幅波动
-    abnormal_torque2 = list(np.sin(np.linspace(0, 10, 400)) * 10 + np.linspace(0, 100, 400)) + list(np.ones(100) * 100)
-    abnormal_angle2 = list(np.linspace(0, 360, 500))
-    
-    # 异常曲线3：有大幅单次下降
-    abnormal_torque3 = list(np.linspace(0, 100, 300))
-    abnormal_torque3[150] = 50  # 制造一个大幅下降
-    abnormal_torque3.extend(list(np.ones(200) * 100))
-    abnormal_angle3 = list(np.linspace(0, 360, 500))
-    
-    # 测试1：批量预测（新格式：[[[torque], [angle]], ...]）
-    print("\n" + "="*60)
-    print("测试1：批量预测（多条曲线）")
-    print("="*60)
-    test_curves = [
-        [normal_torque, normal_angle],
-        [abnormal_torque1, abnormal_angle1],
-        [abnormal_torque2, abnormal_angle2],
-        [abnormal_torque3, abnormal_angle3]
+
+    cases = [
+        ("正常-单步拧紧", _make_single_step_normal(), False),
+        ("正常-两步拧紧(含T1停枪)", _make_two_step_normal(), False),
+        ("异常-屈服压溃平台(L_plat/ρ)", _make_yielding_plateau(), True),
+        ("异常-滑牙缓慢跌落", _make_stripping_drop(), True),
+        ("异常-粘滑尖叫波动", _make_stick_slip(), True),
+        ("异常-认帽脱帽早期跌落", _make_false_snug_drop(), True),
+        ("异常-咬死角度卡滞", _make_angle_stall(), True),
+        ("异常-终拧过冲(η)", _make_overshoot(), True),
     ]
-    result = predictor.predict(test_curves)
-    print(f"\n阈值: {result['threshold']:.4f}")
-    print(f"异常分数: {[f'{s:.4f}' for s in result['recon_errors']]}")
-    print(f"\n说明:")
-    print(f"  - 正常曲线分数在 [0.001, {result['threshold']:.4f})")
-    print(f"  - 异常曲线分数在 [{result['threshold']:.4f}, 1.0]")
-    
-    # 测试2：单条预测
-    print("\n" + "="*60)
-    print("测试2：单条预测")
-    print("="*60)
-    result = predictor.predict([[normal_torque, normal_angle]])
-    print(f"阈值: {result['threshold']:.4f}")
-    print(f"异常分数: {result['recon_errors'][0]:.4f}")
-    print(f"判定: {'异常' if result['recon_errors'][0] >= result['threshold'] else '正常'}")
+
+    print("\n" + "=" * 72)
+    print("RuleBasedDetector V2.0 物理场景演示")
+    print("=" * 72)
+
+    curves = [c[1] for c in cases]
+    detailed = predictor.predict_detailed(curves)
+    threshold = detailed["threshold"]
+
+    all_ok = True
+    for (name, _, expected_anom), score, res in zip(
+        cases, detailed["recon_errors"], detailed["results"]
+    ):
+        pred_anom = score >= threshold
+        matched = pred_anom == expected_anom
+        if not matched:
+            all_ok = False
+        rules = [v["rule"] for v in res.get("violations", [])]
+        diag = ", ".join(res.get("diagnosis", []))
+        print(
+            f"[{'PASS' if matched else 'FAIL'}] {name:<26} | "
+            f"分数={score:.4f} (阈值={threshold:.4f}) | "
+            f"判定={'异常' if pred_anom else '正常'} | 诊断={diag} | 违规={rules}"
+        )
+
+    assert all_ok, "演示用例中存在未通过预期判定的场景"
+    print("\n✅ 所有 V2.0 演示用例均符合预期，且评分 100% 确定性。")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     demo()
